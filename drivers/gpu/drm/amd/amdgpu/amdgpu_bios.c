@@ -26,6 +26,7 @@
  *          Jerome Glisse
  */
 
+#include <linux/firmware.h>
 #include "amdgpu.h"
 #include "atom.h"
 
@@ -417,6 +418,33 @@ static inline bool amdgpu_acpi_vfct_bios(struct amdgpu_device *adev)
 }
 #endif
 
+/*
+ * Redox: an APU's VBIOS normally comes from the ACPI VFCT table or the
+ * expansion ROM BAR, and the backend provides neither. Last resort: a copy of
+ * the board's VBIOS in the firmware directory.
+ */
+static bool amdgpu_redox_read_bios_file(struct amdgpu_device *adev)
+{
+	const struct firmware *fw;
+	char name[40];
+	bool ok = false;
+
+	snprintf(name, sizeof(name), "amdgpu/vbios_%04x_%04x.rom",
+		 adev->pdev->vendor, adev->pdev->device);
+	if (request_firmware(&fw, name, adev->dev))
+		return false;
+	adev->bios = kmemdup(fw->data, fw->size, GFP_KERNEL);
+	if (adev->bios) {
+		ok = check_atom_bios(adev, fw->size);
+		if (ok)
+			adev->bios_size = fw->size;
+		else
+			kfree(adev->bios);
+	}
+	release_firmware(fw);
+	return ok;
+}
+
 static bool amdgpu_get_bios_apu(struct amdgpu_device *adev)
 {
 	if (amdgpu_acpi_vfct_bios(adev)) {
@@ -436,6 +464,11 @@ static bool amdgpu_get_bios_apu(struct amdgpu_device *adev)
 
 	if (amdgpu_read_platform_bios(adev)) {
 		dev_info(adev->dev, "Fetched VBIOS from platform\n");
+		goto success;
+	}
+
+	if (amdgpu_redox_read_bios_file(adev)) {
+		dev_info(adev->dev, "Fetched VBIOS from file\n");
 		goto success;
 	}
 

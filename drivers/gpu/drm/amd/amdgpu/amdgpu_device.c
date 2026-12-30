@@ -2586,6 +2586,92 @@ out:
  * is the first stage in initializing the asic.
  * Returns 0 on success, negative error code on failure.
  */
+/*
+ * Redox bring-up (amdgpud --stage N): run the driver up to a stage, then stop.
+ * The process exits without tearing the device down, so bus mastering goes
+ * off first.
+ */
+extern int amdgpu_redox_stage;
+extern void _exit(int status);
+
+static int amdgpu_device_ip_fini_early(struct amdgpu_device *adev);
+
+static void amdgpu_redox_stage_stop(struct amdgpu_device *adev)
+{
+	static const struct {
+		int hwip;
+		const char *name;
+	} ips[] = {
+		{ GC_HWIP, "GC" }, { SDMA0_HWIP, "SDMA0" }, { DCE_HWIP, "DCN" },
+		{ MP0_HWIP, "PSP(MP0)" }, { MP1_HWIP, "SMU(MP1)" }, { UVD_HWIP, "VCN" },
+		{ NBIO_HWIP, "NBIO" }, { MMHUB_HWIP, "MMHUB" }, { OSSSYS_HWIP, "OSSSYS" },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(ips); i++) {
+		u32 v = amdgpu_ip_version(adev, ips[i].hwip, 0);
+
+		dev_info(adev->dev, "redox: IP %s %u.%u.%u\n", ips[i].name,
+			 (unsigned int)IP_VERSION_MAJ(v),
+			 (unsigned int)IP_VERSION_MIN(v),
+			 (unsigned int)IP_VERSION_REV(v));
+	}
+	for (i = 0; i < adev->num_ip_blocks; i++)
+		dev_info(adev->dev, "redox: ip block %d <%s>\n", i,
+			 adev->ip_blocks[i].version->funcs->name);
+	if (amdgpu_redox_stage == 3) {
+		dev_info(adev->dev, "redox: IB ring tests: %d\n",
+			 amdgpu_ib_ring_tests(adev));
+		for (i = 0; i < adev->num_rings; i++)
+			dev_info(adev->dev, "redox: ring %s: %s\n",
+				 adev->rings[i]->name,
+				 adev->rings[i]->sched.ready ? "ready" : "NOT ready");
+		if (amdgpu_device_has_dc_support(adev)) {
+			struct drm_connector_list_iter iter;
+			struct drm_connector *c;
+
+			drm_connector_list_iter_begin(adev_to_drm(adev), &iter);
+			drm_for_each_connector_iter(c, &iter) {
+				struct drm_display_mode *mode;
+				int n;
+
+				/* Detect and read the EDID; no mode is set. */
+				mutex_lock(&adev_to_drm(adev)->mode_config.mutex);
+				n = c->funcs->fill_modes(c, 4096, 4096);
+				mode = list_first_entry_or_null(&c->modes,
+						struct drm_display_mode, head);
+				dev_info(adev->dev,
+					 "redox: connector %s: %s, %d modes, first %s\n",
+					 c->name,
+					 drm_get_connector_status_name(c->status),
+					 n, mode ? mode->name : "-");
+				mutex_unlock(&adev_to_drm(adev)->mode_config.mutex);
+			}
+			drm_connector_list_iter_end(&iter);
+		}
+		/* The engines read rings in our memory: stop them all. */
+		dev_info(adev->dev, "redox: shutting the IP blocks down\n");
+	}
+	/* PSP keeps its ring until told otherwise, also across driver restarts. */
+	if (amdgpu_redox_stage >= 2)
+		amdgpu_device_ip_fini_early(adev);
+	if (amdgpu_redox_stage >= 2) {
+		struct amdgpu_ip_block *ih;
+
+		dev_info(adev->dev, "redox: firmware: PSP sOS 0x%08x, SMU 0x%08x\n",
+			 adev->psp.sos.fw_version, adev->pm.fw_version);
+		/* Stop the interrupt ring: its memory goes away with us. */
+		ih = amdgpu_device_ip_get_ip_block(adev, AMD_IP_BLOCK_TYPE_IH);
+		if (ih && ih->status.hw)
+			dev_info(adev->dev, "redox: IH shut down: %d\n",
+				 ih->version->funcs->hw_fini(ih));
+	}
+	pci_clear_master(adev->pdev);
+	dev_info(adev->dev, "redox: stage %d done; bus master off, exiting\n",
+		 amdgpu_redox_stage);
+	_exit(0);
+}
+
 static int amdgpu_device_ip_early_init(struct amdgpu_device *adev)
 {
 	struct amdgpu_ip_block *ip_block;
@@ -2656,6 +2742,9 @@ static int amdgpu_device_ip_early_init(struct amdgpu_device *adev)
 			return r;
 		break;
 	}
+
+	if (amdgpu_redox_stage == 1)
+		amdgpu_redox_stage_stop(adev);
 
 	if (amdgpu_has_atpx() &&
 	    (amdgpu_is_atpx_hybrid() ||
@@ -3007,6 +3096,9 @@ static int amdgpu_device_ip_init(struct amdgpu_device *adev)
 	r = amdgpu_device_fw_loading(adev);
 	if (r)
 		goto init_failed;
+
+	if (amdgpu_redox_stage == 2)
+		amdgpu_redox_stage_stop(adev);
 
 	r = amdgpu_device_ip_hw_init_phase2(adev);
 	if (r)
@@ -4582,6 +4674,11 @@ fence_driver_init:
 	if (amdgpu_sriov_vf(adev)) {
 		amdgpu_virt_release_full_gpu(adev, true);
 		flush_delayed_work(&adev->delayed_init_work);
+	}
+
+	if (amdgpu_redox_stage == 3) {
+		cancel_delayed_work_sync(&adev->delayed_init_work);
+		amdgpu_redox_stage_stop(adev);
 	}
 
 	/*
@@ -6724,6 +6821,13 @@ void amdgpu_pci_resume(struct pci_dev *pdev)
 	amdgpu_device_unlock_reset_domain(adev->reset_domain);
 }
 
+/*
+ * The backend's pci_save_state() and pci_restore_state() do nothing, and a
+ * GPU reset loses config space (BARs included). Keep a copy here. One GPU.
+ */
+static u32 amdgpu_redox_pci_state[64];
+static bool amdgpu_redox_pci_saved;
+
 bool amdgpu_device_cache_pci_state(struct pci_dev *pdev)
 {
 #ifdef __linux__
@@ -6749,7 +6853,18 @@ bool amdgpu_device_cache_pci_state(struct pci_dev *pdev)
 		return false;
 	}
 #elif defined(__FreeBSD__)
-	pci_save_state(pdev);
+	{
+		u32 id;
+		int i;
+
+		pci_read_config_dword(pdev, 0, &id);
+		if (id == 0xffffffff)
+			return false;
+		for (i = 0; i < ARRAY_SIZE(amdgpu_redox_pci_state); i++)
+			pci_read_config_dword(pdev, i * 4,
+					      &amdgpu_redox_pci_state[i]);
+		amdgpu_redox_pci_saved = true;
+	}
 #endif
 
 	return true;
@@ -6772,6 +6887,21 @@ bool amdgpu_device_load_pci_state(struct pci_dev *pdev)
 	} else {
 		DRM_WARN("Failed to load PCI state, err:%d\n", r);
 		return false;
+	}
+#elif defined(__FreeBSD__)
+	{
+		int i;
+
+		if (!amdgpu_redox_pci_saved)
+			return false;
+		/* BARs and the rest first, then the command register. */
+		for (i = ARRAY_SIZE(amdgpu_redox_pci_state) - 1; i >= 2; i--)
+			pci_write_config_dword(pdev, i * 4,
+					       amdgpu_redox_pci_state[i]);
+		/* Zeroes in the status half clear nothing. */
+		pci_write_config_dword(pdev, PCI_COMMAND,
+				       amdgpu_redox_pci_state[1] & 0xffff);
+		dev_info(&pdev->dev, "redox: PCI config space restored\n");
 	}
 #endif
 
